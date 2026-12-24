@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+ENV/
+
+# Environment variables & secrets
+.env
+.env.local
+*.pem
+*.key
+
+# Storage & Logs (keep directory structure with .gitkeep)
+logs/*
+!logs/.gitkeep
+storage/projects/*
+!storage/projects/.gitkeep
+storage/characters/*
+!storage/characters/.gitkeep
+storage/artwork/*
+!storage/artwork/.gitkeep
+storage/videos/*
+!storage/videos/.gitkeep
+storage/subtitles/*
+!storage/subtitles/.gitkeep
+storage/exports/*
+!storage/exports/.gitkeep
+*.db
+*.sqlite3
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Testing & Coverage
+.pytest_cache/
+.coverage
+htmlcov/
