@@ -1,221 +1,196 @@
-"""
-NEXORA-AI-STUDIO - Main Entry Point (main.py)
+"""CLI & Service Entrypoint (main.py) for NEXORA-AI-STUDIO.
 
-This module serves as the primary entry point for launching the NEXORA AI Studio
-application. It handles:
-- Environment & configuration loading
-- Directory verification (storage, logs, exports)
-- Core logging initialization
-- Graceful startup and shutdown of the application server (app.py)
-- Comprehensive error handling for startup diagnostics
+Provides command-line workflows for health checks, prompt execution,
+execution planning, workflow runs, self-correction audits, and optional
+Streamlit launcher integration with graceful shutdown handling.
 """
 
-import os
+from __future__ import annotations
+
+import argparse
+import json
+import signal
 import sys
-import logging
-from pathlib import Path
-from typing import List
+from typing import Any, List, Optional
+
+from core.context_manager import context_manager
+from core.omni_engine import DEFAULT_FORBIDDEN_CANON_TERMS, OmniRequest, omni_engine
+from core.self_correction import CorrectionRequest, self_correction_engine
+from core.system_controller import system_controller
+from utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 
-# ------------------------------------------------------------------------------
-# 1. Directory Initialization & Verification
-# ------------------------------------------------------------------------------
-BASE_DIR: Path = Path(__file__).resolve().parent
-
-REQUIRED_DIRECTORIES: List[str] = [
-    "logs",
-    "storage/projects",
-    "storage/characters",
-    "storage/artwork",
-    "storage/videos",
-    "storage/subtitles",
-    "storage/exports",
-]
-
-
-def ensure_directories() -> None:
-    """
-    Ensures all required runtime directories exist before the application starts.
-    Creates missing directories safely.
-    """
-    for rel_path in REQUIRED_DIRECTORIES:
-        dir_path = BASE_DIR / rel_path
-        try:
-            dir_path.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            print(f"[CRITICAL] Failed to create directory '{dir_path}': {exc}", file=sys.stderr)
-            raise
-
-
-# ------------------------------------------------------------------------------
-# 2. Logging Configuration
-# ------------------------------------------------------------------------------
-def setup_logging() -> logging.Logger:
-    """
-    Configures root logging to output both to the console and to a persistent
-    log file inside the `logs/` directory.
-    """
-    log_file = BASE_DIR / "logs" / "nexora_studio.log"
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-        handlers=[
-            logging.StreamHandler(sys.stdout),
-            logging.FileHandler(log_file, encoding="utf-8"),
-        ],
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="nexora-main",
+        description="NEXORA-AI-STUDIO CLI & lifecycle entrypoint.",
     )
-    return logging.getLogger("NEXORA.Main")
+    subparsers = parser.add_subparsers(dest="command", required=False)
+
+    # health
+    subparsers.add_parser("health", help="Print system health and telemetry JSON.")
+
+    # run
+    run_p = subparsers.add_parser("run", help="Execute a prompt via OmniEngine.")
+    run_p.add_argument("prompt", help="Prompt text to execute.")
+    run_p.add_argument("--task-type", default="story", help="Task route (story, script, panel, visual, quality).")
+    run_p.add_argument("--project-id", default="the_abyssent", help="Project identifier.")
+    run_p.add_argument("--age-mode", default="kael_45", choices=["kael_45", "kael_20"], help="Kael age mode.")
+    run_p.add_argument("--provider", default=None, help="Optional provider override.")
+    run_p.add_argument("--budget-usd", type=float, default=0.01, help="Budget cap in USD.")
+    run_p.add_argument("--no-canon", action="store_true", help="Disable canon enforcement.")
+    run_p.add_argument("--extra-forbidden", default="", help="Comma-separated extra forbidden terms.")
+
+    # plan
+    plan_p = subparsers.add_parser("plan", help="Create an execution plan.")
+    plan_p.add_argument("goal", help="Goal to decompose into steps.")
+    plan_p.add_argument("--template", default="manhwa_chapter", help="Plan template name.")
+    plan_p.add_argument("--project-id", default="the_abyssent", help="Project identifier.")
+    plan_p.add_argument("--age-mode", default="kael_45", help="Kael age mode.")
+    plan_p.add_argument("--budget-usd", type=float, default=None, help="Optional budget cap in USD.")
+
+    # workflow
+    wf_p = subparsers.add_parser("workflow", help="Run a registered WorkflowEngine pipeline.")
+    wf_p.add_argument("workflow_name", help="Workflow name (e.g., abyssent_chapter, shorts_reel_pipeline).")
+    wf_p.add_argument("goal", help="Workflow goal.")
+    wf_p.add_argument("--project-id", default="the_abyssent", help="Project identifier.")
+    wf_p.add_argument("--age-mode", default="kael_45", help="Kael age mode.")
+    wf_p.add_argument("--budget-usd", type=float, default=None, help="Optional budget cap in USD.")
+
+    # audit
+    aud_p = subparsers.add_parser("audit", help="Run SelfCorrectionEngine on text.")
+    aud_p.add_argument("text", help="Text to audit and repair.")
+    aud_p.add_argument("--task-type", default="story", help="Task type.")
+    aud_p.add_argument("--project-id", default="the_abyssent", help="Project identifier.")
+    aud_p.add_argument("--max-passes", type=int, default=2, help="Maximum repair passes.")
+
+    # ui
+    ui_p = subparsers.add_parser("ui", help="Launch the Streamlit workbench (app.py).")
+    ui_p.add_argument("--port", type=int, default=8501, help="Streamlit server port.")
+    ui_p.add_argument("--host", default="0.0.0.0", help="Streamlit bind address.")
+
+    return parser
 
 
-# ------------------------------------------------------------------------------
-# 3. Environment & Config Loader
-# ------------------------------------------------------------------------------
-def load_environment(logger: logging.Logger) -> None:
-    """
-    Attempts to load environment variables from a `.env` file if python-dotenv
-    is installed. Logs a clear message if `.env` is missing.
-    """
-    env_path = BASE_DIR / ".env"
-    try:
-        from dotenv import load_dotenv  # type: ignore
+def dispatch_command(args: argparse.Namespace) -> Dict[str, Any]:
+    """Execute a parsed CLI command and return a JSON-serializable payload."""
+    cmd = args.command or "health"
 
-        if env_path.exists():
-            load_dotenv(dotenv_path=env_path)
-            logger.info("Loaded environment variables from .env")
-        else:
-            logger.warning(".env file not found. Using system environment variables / defaults.")
-    except ImportError:
-        logger.warning("python-dotenv is not installed. Skipping .env file loading.")
+    if cmd == "health":
+        return system_controller.health_check()
+
+    if cmd == "run":
+        enforce_canon = not bool(args.no_canon)
+        extra_terms = [t.strip() for t in (args.extra_forbidden or "").split(",") if t.strip()]
+        context: dict[str, Any] = {}
+        if extra_terms:
+            context["forbidden_terms"] = extra_terms
+
+        with context_manager.context_scope(
+            name=f"cli_{args.task_type}",
+            scope_key=args.project_id,
+            project_id=args.project_id,
+            character_age_mode=args.age_mode,
+            enforce_canon=enforce_canon,
+        ):
+            assembled = context_manager.assemble_prompt(args.prompt, scope_key=args.project_id)
+            res = omni_engine.run(
+                OmniRequest(
+                    prompt=assembled,
+                    task_type=args.task_type,
+                    project_id=args.project_id,
+                    provider=args.provider,
+                    budget_usd=args.budget_usd,
+                    enforce_canon=enforce_canon,
+                    character_age_mode=args.age_mode,
+                    context=context,
+                )
+            )
+            return res.to_dict()
+
+    if cmd == "plan":
+        plan = system_controller.create_plan(
+            goal=args.goal,
+            template=args.template,
+            project_id=args.project_id,
+            character_age_mode=args.age_mode,
+            budget_usd=args.budget_usd,
+        )
+        return plan.to_dict()
+
+    if cmd == "workflow":
+        rec = system_controller.run_workflow(
+            workflow_name=args.workflow_name,
+            goal=args.goal,
+            project_id=args.project_id,
+            character_age_mode=args.age_mode,
+            budget_usd=args.budget_usd,
+        )
+        return rec.to_dict()
+
+    if cmd == "audit":
+        corr = self_correction_engine.audit_and_fix(
+            CorrectionRequest(
+                text=args.text,
+                task_type=args.task_type,
+                project_id=args.project_id,
+                max_passes=args.max_passes,
+            )
+        )
+        return corr.to_dict()
+
+    if cmd == "ui":
+        return {"status": "ui_requested", "port": args.port, "host": args.host}
+
+    return {"status": "unknown_command", "command": cmd}
 
 
-def load_config(logger: logging.Logger) -> dict:
-    """
-    Loads runtime settings from environment variables or config.py if available.
-    """
-    host = os.getenv("APP_HOST", "0.0.0.0")
-    port_str = os.getenv("APP_PORT", "8000")
-    debug = os.getenv("APP_DEBUG", "false").lower() in ("true", "1", "yes")
+def _install_signal_handlers() -> None:
+    def _handle_exit(signum: int, _frame: Any) -> None:
+        logger.info(f"Received signal {signum}; shutting down NEXORA-AI-STUDIO.")
+        system_controller.shutdown()
+        sys.exit(0)
 
-    try:
-        port = int(port_str)
-    except ValueError:
-        logger.warning(f"Invalid APP_PORT '{port_str}'. Falling back to default 8000.")
-        port = 8000
-
-    # Optional override from config.py if already uploaded
-    try:
-        import config  # type: ignore
-
-        host = getattr(config, "HOST", host)
-        port = getattr(config, "PORT", port)
-        debug = getattr(config, "DEBUG", debug)
-        logger.info("Loaded configuration overrides from config.py")
-    except ImportError:
-        logger.info("config.py not found yet; using environment/default settings.")
-    except Exception as exc:
-        logger.error(f"Error while reading config.py: {exc}")
-
-    return {"host": host, "port": port, "debug": debug}
-
-
-# ------------------------------------------------------------------------------
-# 4. Application Runner
-# ------------------------------------------------------------------------------
-def start_application(settings: dict, logger: logging.Logger) -> None:
-    """
-    Imports and launches the application defined in `app.py`.
-    Supports common Python frameworks (FastAPI/ASGI via uvicorn, Flask, or a custom `run()`/`main()` function).
-    """
-    logger.info("Starting NEXORA-AI-STUDIO...")
-
-    try:
-        import app as app_module  # type: ignore
-    except ImportError as exc:
-        logger.error(f"Could not import app.py: {exc}")
-        raise
-
-    # Case 1: app.py exposes a custom main() or run() function
-    if hasattr(app_module, "main") and callable(app_module.main):
-        logger.info("Executing app.main()...")
-        app_module.main()
-        return
-
-    if hasattr(app_module, "run") and callable(app_module.run):
-        logger.info("Executing app.run()...")
-        app_module.run()
-        return
-
-    # Case 2: app.py exposes an ASGI/WSGI `app` object
-    if hasattr(app_module, "app"):
-        app_instance = app_module.app
-
-        # Try launching via Uvicorn (FastAPI / Starlette)
+    for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            import uvicorn  # type: ignore
-
-            logger.info(
-                f"Launching ASGI server at http://{settings['host']}:{settings['port']} "
-                f"(debug={settings['debug']})"
-            )
-            uvicorn.run(
-                app_instance,
-                host=settings["host"],
-                port=settings["port"],
-                reload=settings["debug"],
-            )
-            return
-        except ImportError:
-            logger.info("uvicorn not installed; checking if app supports .run() (e.g., Flask).")
-
-        # Fallback for Flask-like apps
-        if hasattr(app_instance, "run") and callable(app_instance.run):
-            logger.info(
-                f"Launching WSGI server at http://{settings['host']}:{settings['port']} "
-                f"(debug={settings['debug']})"
-            )
-            app_instance.run(
-                host=settings["host"],
-                port=settings["port"],
-                debug=settings["debug"],
-            )
-            return
-
-    logger.warning(
-        "app.py was imported, but no callable main(), run(), or compatible `app` instance was found."
-    )
+            signal.signal(sig, _handle_exit)
+        except Exception:
+            pass
 
 
-# ------------------------------------------------------------------------------
-# 5. Main Execution Block
-# ------------------------------------------------------------------------------
-def main() -> int:
-    """
-    Coordinates directory setup, logging, configuration loading, and server startup.
-    Returns exit code 0 on clean shutdown, 1 on failure.
-    """
+def main(argv: Optional[List[str]] = None) -> int:
+    """CLI entrypoint returning process exit code."""
+    _install_signal_handlers()
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    system_controller.startup(start_scheduler=False)
     try:
-        ensure_directories()
-        logger = setup_logging()
-        logger.info("=" * 60)
-        logger.info("NEXORA-AI-STUDIO Boot Sequence Initiated")
-        logger.info("=" * 60)
+        if args.command == "ui":
+            import subprocess
 
-        load_environment(logger)
-        settings = load_config(logger)
-        start_application(settings, logger)
+            cmd = [
+                sys.executable,
+                "-m",
+                "streamlit",
+                "run",
+                "app.py",
+                "--server.port",
+                str(args.port),
+                "--server.address",
+                str(args.host),
+            ]
+            logger.info(f"Launching Streamlit UI: {' '.join(cmd)}")
+            return subprocess.call(cmd)
 
-        logger.info("NEXORA-AI-STUDIO shut down cleanly.")
+        payload = dispatch_command(args)
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
-
-    except KeyboardInterrupt:
-        print("\n[INFO] Shutdown requested by user (KeyboardInterrupt). Exiting gracefully.")
-        return 0
-    except Exception as exc:
-        print(f"[FATAL] NEXORA-AI-STUDIO failed to start: {exc}", file=sys.stderr)
-        return 1
+    finally:
+        system_controller.shutdown()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
